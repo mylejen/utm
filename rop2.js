@@ -80,35 +80,44 @@
     });
     var summary = document.createElement('div'); summary.id = 'mu-sales-summary';
     summary.style.cssText = 'width:100%;font-weight:bold;color:blue;font-size:18px;margin-top:12px'; tools.after(summary);
-    var lastSignature = '', controller, requestNumber = 0;
-    function filters() { return JSON.stringify([status.value,limit.value,column.value,value.value,start.value,end.value]); }
+    var lastSignature = '', controller, requestNumber = 0, awaitingReport = false;
+    function filters() {
+      return JSON.stringify([status, limit, column, value, start, end].map(function (field) {
+        return field ? field.value : '';
+      }));
+    }
     var appliedFilters = filters();
     function findTotal() {
+      var label = /^(?:JUMLAH NILAI KESELURUHAN|JUMLAH KESELURUHAN)\s*[:=]\s*RM\s*[\d,.]+/i;
       return Array.from(document.querySelectorAll('body *')).find(function (el) {
-        return !el.closest('#mu-sales-summary') && /^JUMLAH NILAI KESELURUHAN\s*=/i.test(el.textContent.trim()) && el.textContent.trim().length < 160 && !Array.from(el.children).some(function (c) { return /JUMLAH NILAI KESELURUHAN/i.test(c.textContent); });
+        if (el.closest('#mu-sales-summary')) return false;
+        var text = el.textContent.trim();
+        return text.length < 160 && label.test(text) &&
+          !Array.from(el.children).some(function (child) { return label.test(child.textContent.trim()); });
       });
     }
     // Keep the webhook's original DD-MM-YYYY payload contract.
     function apiDate(value) { return /^\d{4}-\d{2}-\d{2}$/.test(value) ? value.split('-').reverse().join('-') : value; }
-    function snapshot(text) {
+    function snapshot(text, filterColumn, filterValue, startDate, endDate) {
       var match = text.match(/RM\s*([\d,]+(?:\.\d+)?)/i);
       if (!match) return null;
-      return {hostname:location.hostname,keyword:column && ['invoice_number','extra_field_3'].includes(column.value) ? value.value : '',startdate:apiDate(start.value),enddate:apiDate(end.value),totalamount:match[1].replace(/,/g,'')};
+      return {hostname:location.hostname,keyword:['invoice_number','extra_field_3'].includes(filterColumn) ? filterValue : '',startdate:apiDate(startDate),enddate:apiDate(endDate),totalamount:match[1].replace(/,/g,'')};
     }
     function line(text, colour) { var p=document.createElement('p'); p.textContent=text; p.style.color=colour || 'blue'; summary.appendChild(p); }
-    async function refresh(force) {
-      if (filters() !== appliedFilters) return;
+    async function refresh() {
+      if (awaitingReport || filters() !== appliedFilters) return;
       var total = findTotal(); if (!total) return;
-      var data = snapshot(total.textContent); if (!data) return;
-      var wa = column.value === 'extra_field_2' && value.value.toLowerCase() === 'whatsapp';
-      if (wa) data.keyword = value.value;
+      var [, pageLimit, filterColumn, filterValue, startDate, endDate] = JSON.parse(appliedFilters);
+      var data = snapshot(total.textContent, filterColumn, filterValue, startDate, endDate); if (!data) return;
+      var wa = filterColumn === 'extra_field_2' && filterValue.toLowerCase() === 'whatsapp';
+      if (wa) data.keyword = filterValue;
       var signature = JSON.stringify([data,wa]);
-      if (!force && signature === lastSignature) return;
+      if (signature === lastSignature) return;
       lastSignature = signature;
       var number = ++requestNumber; if (controller) controller.abort(); controller = new AbortController();
       summary.replaceChildren(); line(total.textContent.trim());
       // The total can cover just the current page. Never treat it as all filtered sales.
-      if (limit.value !== 'all') { line('Pilih Semua dan jana laporan untuk kiraan kos/ROAS.'); return; }
+      if (pageLimit !== 'all') { line('Pilih Semua dan jana laporan untuk kiraan kos/ROAS.'); return; }
       try {
         var response = await fetch('https://webhook.site/check-cost-' + (wa ? 'wa' : 'meta'), {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data),signal:controller.signal});
         if (!response.ok) throw new Error('HTTP ' + response.status);
@@ -122,18 +131,39 @@
       } catch (error) { if (number === requestNumber && error.name !== 'AbortError') line('Kos/ROAS tidak tersedia: ' + error.message,'red'); }
     }
     // Report rendering may be asynchronous. Observe replacement totals without duplicating the toolbar.
-    var timer;
+    var timer, previousTotal, previousText;
+    function reportRequested() {
+      if (show.disabled) return;
+      appliedFilters = filters();
+      awaitingReport = true;
+      previousTotal = findTotal();
+      previousText = previousTotal && previousTotal.textContent;
+      lastSignature = '';
+      ++requestNumber;
+      if (controller) controller.abort();
+      summary.replaceChildren();
+    }
+    show.addEventListener('click', reportRequested, true);
+    form.addEventListener('submit', reportRequested, true);
     var summaryObserver = new MutationObserver(function (records) {
       if (records.every(function (r) { return summary.contains(r.target) || r.target === summary; })) return;
-      clearTimeout(timer); timer = setTimeout(function () { refresh(false); },300);
+      if (awaitingReport) {
+        var total = findTotal();
+        if (!total || (total === previousTotal && total.textContent === previousText &&
+            !records.some(function (record) { return total.contains(record.target); }))) return;
+        awaitingReport = false;
+      }
+      clearTimeout(timer); timer = setTimeout(refresh,300);
     });
     summaryObserver.observe(document.body,{childList:true,subtree:true,characterData:true});
     cleanup = function () {
+      show.removeEventListener('click', reportRequested, true);
+      form.removeEventListener('submit', reportRequested, true);
       summaryObserver.disconnect(); clearTimeout(timer);
       ++requestNumber; if (controller) controller.abort();
       tools.remove(); summary.remove();
     };
-    refresh(false);
+    refresh();
   }
   // A persistent lifecycle handles late extension injection and DOM replacement.
   // Nothing is auto-submitted on page load; shortcut clicks apply today's defaults.
